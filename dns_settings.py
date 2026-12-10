@@ -1,449 +1,249 @@
 #!/usr/bin/env python3
-"""
-Domenebi.ge DNS management flow automation (existing account).
-
-Scope:
-- Login to existing account
-- Open target domain zone/management page
-- Add DNS records: A / NS / CNAME / TXT
-- Save/apply changes
-- Capture confirmation/error states and artifacts
-"""
-
+"""Preview or apply DNS additions for one verified registrar account and zone."""
 import argparse
+from dataclasses import dataclass, replace
+import ipaddress
 import json
-import time
-from datetime import datetime
-from pathlib import Path
-from typing import Optional
+import re
+import sys
+from urllib.parse import urljoin, urlsplit
 
-from playwright.sync_api import sync_playwright
-
-BASE_URL = "https://domenebi.ge"
+from portal_safety import (ACCOUNT_MARKER, BASE_URL, BoundaryError, RegistrarParser, account, account_email, diagnostics, domain_name,
+                           one, read_secret, require_origin)
 
 
-def log(msg: str):
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+@dataclass(frozen=True)
+class Record:
+    type: str
+    name: str
+    value: str
+    ttl: int | None = None
 
 
-def parse_record(s: str) -> dict:
-    # format: TYPE:name:value[:ttl[:priority]]
-    parts = s.split(":")
-    if len(parts) < 3:
-        raise ValueError(f"Invalid --record format: {s}")
-    record_type, name, value = parts[0].upper().strip(), parts[1].strip(), parts[2].strip()
-    ttl = parts[3].strip() if len(parts) >= 4 and parts[3].strip() else None
-    priority = parts[4].strip() if len(parts) >= 5 and parts[4].strip() else None
-    if record_type not in {"A", "NS", "CNAME", "TXT"}:
-        raise ValueError(f"Unsupported record type: {record_type}")
-    return {
-        "type": record_type,
-        "name": name,
-        "value": value,
-        "ttl": ttl,
-        "priority": priority,
-    }
-
-
-def first_visible(page, selectors, timeout=1200):
-    for sel in selectors:
+def record_fields(fields):
+    if not isinstance(fields, dict) or set(fields) - {"type", "name", "value", "ttl"}:
+        raise BoundaryError("invalid record fields")
+    if not all(isinstance(fields.get(k), str) for k in ("type", "name", "value")):
+        raise BoundaryError("type, name and value are required")
+    kind, name, value = fields["type"].upper(), fields["name"].lower(), fields["value"]
+    if kind not in {"A", "NS", "CNAME", "TXT"}:
+        raise BoundaryError("unsupported record type")
+    label = r"[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?"
+    if name != "@" and (len(name) > 253 or not re.fullmatch(fr"(?:\*\.)?{label}(?:\.{label})*|\*", name)):
+        raise BoundaryError("expected a relative record name or @")
+    if kind == "A":
         try:
-            loc = page.locator(sel).first
-            if loc.is_visible(timeout=timeout):
-                return loc, sel
-        except Exception:
-            pass
-    return None, None
+            value = str(ipaddress.IPv4Address(value))
+        except ValueError:
+            raise BoundaryError("invalid IPv4 value") from None
+    elif kind in {"NS", "CNAME"}:
+        value = domain_name(value)
+    elif not value or any(ord(c) < 32 or c == "\x7f" for c in value):
+        raise BoundaryError("invalid TXT value")
+    ttl = fields.get("ttl")
+    if ttl is not None:
+        if not re.fullmatch(r"[0-9]{1,10}", str(ttl)) or int(ttl) > 2147483647:
+            raise BoundaryError("invalid TTL")
+        ttl = int(ttl)
+    return Record(kind, name, value, ttl)
 
 
-def click_any(page, selectors, label: str, timeout=1200, force=False):
-    loc, sel = first_visible(page, selectors, timeout=timeout)
-    if not loc:
-        return False, None
-    try:
-        loc.scroll_into_view_if_needed(timeout=2000)
-    except Exception:
-        pass
-    try:
-        loc.click(timeout=2500, force=force)
-        log(f"Clicked {label} via: {sel}")
-        return True, sel
-    except Exception:
-        return False, sel
+def parse_record(value):
+    parts = value.split(":")
+    if not 3 <= len(parts) <= 4 or parts[0].upper() == "TXT" and len(parts) != 3:
+        raise BoundaryError("ambiguous record; use --record-json for TXT values or TTLs")
+    return record_fields(dict(zip(("type", "name", "value", "ttl"), parts)))
 
 
-def fill_any(page, selectors, value: str, label: str, timeout=1200):
-    for sel in selectors:
-        try:
-            loc = page.locator(sel).first
-            if loc.is_visible(timeout=timeout) and loc.is_enabled():
-                loc.fill(value)
-                log(f"Filled {label} via: {sel}")
-                return True, sel
-        except Exception:
-            pass
-    return False, None
+def login(page, email, password):
+    page.goto(BASE_URL)
+    require_origin(page.url)
+    trigger = page.locator('#header-cart + div:visible, [data-testid="auth-button"]:visible')
+    one(trigger, "login trigger").click()
+    form = one(page.locator("form:visible").filter(has=page.locator("input#username")), "login form")
+    require_origin(page.url)
+    one(form.locator("input#username"), "username field").fill(email)
+    one(form.locator("input#password"), "password field").fill(password)
+    one(form.locator('button[type="submit"]'), "login submit control").click()
+    page.locator(ACCOUNT_MARKER).first.wait_for()
+    account(page, email)
 
 
-def save_shot(page, out_dir: Path, name: str):
-    path = out_dir / f"{name}.png"
-    page.screenshot(path=str(path), full_page=True)
-    return str(path)
+def open_domain_zone(page, email, zone):
+    page.goto(BASE_URL + "/profile/domains")
+    account(page, email)
+    rows = page.locator('tr, [data-testid="domain-row"]')
+    matches = []
+    for row in rows.all():
+        names = row.locator('td, [data-domain-name]').all()
+        if any((cell.get_attribute("data-domain-name") or cell.inner_text()).strip()
+               .lower().removesuffix(".") == zone for cell in names):
+            matches.append(row)
+    if len(matches) != 1:
+        raise BoundaryError("expected one exact domain row")
+    action = one(matches[0].get_by_role("link", name=re.compile(r"^(Manage|მართვა)$", re.I)), "zone management link")
+    href = action.get_attribute("href")
+    if not href:
+        raise BoundaryError("missing zone management destination")
+    target = urljoin(page.url, href)
+    require_origin(target)
+    if not urlsplit(target).path.startswith("/profile/"):
+        raise BoundaryError("unexpected management path")
+    page.goto(target)
+    verify_zone(page, email, zone)
 
 
-def open_auth_modal(page):
-    selectors = [
-        "#header-cart + div",
-        'button:has-text("შესვლა")',
-        'a:has-text("შესვლა")',
-        'text=შესვლა',
-        'text=Login',
-        'text=Sign in',
-        'text=ავტორიზაცია',
-    ]
-    ok, sel = click_any(page, selectors, "auth trigger", timeout=2500)
-    if not ok:
-        raise RuntimeError(f"Auth trigger not found. last={sel}")
-    page.wait_for_timeout(1200)
+def verify_zone(page, email, zone):
+    account(page, email)
+    marker = one(page.locator('[data-zone-name], [data-testid="zone-name"], h1[aria-label="DNS zone"]'), "active DNS zone")
+    if domain_name(marker.get_attribute("data-zone-name") or marker.inner_text()) != zone:
+        raise BoundaryError("active DNS zone mismatch")
 
 
-def login(page, email: str, password: str):
-    open_auth_modal(page)
-
-    # Ensure login tab (not registration)
-    click_any(page, [
-        'span.cursor-pointer:has-text("შესვლა")',
-        'button:has-text("შესვლა")',
-        'text=Login',
-        'text=Sign in',
-    ], "login tab", timeout=900)
-
-    ok_u, _ = fill_any(page, [
-        "input#username",
-        'input[type="email"]',
-        'input[name*="email" i]',
-    ], email, "email")
-    ok_p, _ = fill_any(page, [
-        "input#password",
-        'input[type="password"]',
-    ], password, "password")
-
-    if not (ok_u and ok_p):
-        raise RuntimeError("Login fields not found")
-
-    ok_submit, _ = click_any(page, [
-        'button[type="submit"]',
-        'button:has-text("შესვლა")',
-        'button:has-text("Login")',
-        'button:has-text("Sign in")',
-    ], "login submit", timeout=2500)
-    if not ok_submit:
-        raise RuntimeError("Login submit button not found")
-
-    page.wait_for_timeout(3000)
-
-    # Fail fast on auth errors / still unauthenticated state
-    body = ""
-    try:
-        body = page.inner_text("body")
-    except Exception:
-        pass
-
-    auth_error_markers = ["არასწორი", "შეცდომა", "invalid", "wrong", "not found"]
-    if any(m in body.lower() for m in [x.lower() for x in auth_error_markers]) and page.locator("input#username").first.is_visible(timeout=500):
-        raise RuntimeError("Login appears failed (auth form/error still visible)")
-
-    authed_indicators = [
-        "/profile" in page.url,
-        page.locator('a[href*="/profile"]').first.count() > 0,
-    ]
-    if not any(authed_indicators):
-        # try entering profile directly; if redirected back/home+auth then fail
-        page.goto(f"{BASE_URL}/profile", wait_until="domcontentloaded", timeout=30000)
-        page.wait_for_timeout(1200)
-        if "/profile" not in page.url:
-            raise RuntimeError("Login not confirmed (profile not reachable)")
+def relative_owner(value, zone):
+    name = value.strip().lower()
+    absolute = name.removesuffix(".")
+    if absolute == zone:
+        return "@"
+    if absolute.endswith("." + zone):
+        return absolute[:-(len(zone) + 1)]
+    if name.endswith(".") or not name:
+        raise BoundaryError("unexpected record owner in DNS inventory")
+    return name
 
 
-def open_domain_zone(page, domain: str):
-    # Direct profile routes first
-    for route in [
-        f"{BASE_URL}/profile/domains",
-        f"{BASE_URL}/profile/domain",
-        f"{BASE_URL}/profile",
-    ]:
-        try:
-            page.goto(route, wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(1500)
-            if "/profile" in page.url:
-                break
-        except Exception:
-            pass
-
-    # Domain row/card/entry access selectors
-    domain_row_selectors = [
-        f'a:has-text("{domain}")',
-        f'tr:has-text("{domain}")',
-        f'[class*="domain" i]:has-text("{domain}")',
-        f'[data-testid*="domain" i]:has-text("{domain}")',
-    ]
-    row, sel = first_visible(page, domain_row_selectors, timeout=3000)
-    if not row:
-        raise RuntimeError(f"Domain entry not found for: {domain}")
-    log(f"Found domain entry via: {sel}")
-
-    # Usually there is a Manage button near row/card
-    manage_selectors = [
-        f'tr:has-text("{domain}") button:has-text("მართვა")',
-        f'div:has-text("{domain}") button:has-text("მართვა")',
-        f'div:has-text("{domain}") a:has-text("მართვა")',
-        'button:has-text("მართვა")',
-        'a:has-text("მართვა")',
-        'text=Manage',
-    ]
-    ok, _ = click_any(page, manage_selectors, "domain manage")
-    if not ok:
-        # fallback click domain row itself
-        try:
-            row.click(timeout=2500)
-            ok = True
-        except Exception:
-            pass
-    if not ok:
-        raise RuntimeError("Could not open domain management page")
-
-    page.wait_for_timeout(1800)
-
-    # Try opening nameserver/records tab
-    click_any(page, [
-        'text=Nameservers',
-        'text=NS-ის მართვა',
-        'text=NS ჩანაწერები',
-        'text=ჩანაწერები',
-        'text=Records',
-    ], "records tab", timeout=1200)
-    page.wait_for_timeout(1000)
+def read_records(page, email, zone):
+    verify_zone(page, email, zone)
+    table = one(page.locator('table[aria-label="DNS records"], table[data-testid="dns-records"]'), "DNS records table")
+    headers = [text.strip().lower() for text in table.locator("thead th").all_inner_texts()]
+    if not {"type", "name", "value", "ttl"} <= set(headers) or len(headers) != len(set(headers)):
+        raise BoundaryError("unrecognized DNS table columns")
+    rows = table.locator("tbody tr").all()
+    if table.get_attribute("data-total") != str(len(rows)):
+        raise BoundaryError("complete DNS inventory could not be verified")
+    records = []
+    for row in rows:
+        values = row.locator("td").all_inner_texts()
+        if len(values) != len(headers):
+            raise BoundaryError("incomplete DNS row")
+        fields = dict(zip(headers, values))
+        fields["name"] = relative_owner(fields["name"], zone)
+        # Other RR types can still conflict with a CNAME at the same owner.
+        if fields["type"].upper() not in {"A", "NS", "CNAME", "TXT"}:
+            records.append(Record(fields["type"].upper(), fields["name"].lower(), fields["value"]))
+        else:
+            records.append(record_fields({k: fields[k] for k in ("type", "name", "value", "ttl")}))
+    return records
 
 
-def ensure_records_ui(page):
-    # Activate Premium DNS if needed
-    click_any(page, [
-        'button:has-text("Premium DNS გააქტიურება")',
-        'button:has-text("Activate Premium DNS")',
-        'button:has-text("გაიაქტიურე Premium DNS")',
-    ], "activate premium dns", timeout=900)
-    page.wait_for_timeout(1000)
+def needs_add(existing, desired):
+    owner = [r for r in existing if r.name == desired.name]
+    same = [r for r in owner if r.type == desired.type and r.value == desired.value]
+    if len(same) > 1 or any(r.type != desired.type and "CNAME" in (r.type, desired.type) for r in owner):
+        raise BoundaryError("conflicting or duplicate DNS records")
+    if any(r.type == desired.type and r.ttl is not None and desired.ttl not in (None, r.ttl) for r in owner):
+        raise BoundaryError("record set TTL conflict")
+    if desired.type == "CNAME" and any(r.value != desired.value for r in owner):
+        raise BoundaryError("CNAME target conflict")
+    return not same
 
 
-def add_record(page, record: dict):
-    # Open add record modal/form
-    ok, _ = click_any(page, [
-        'button:has-text("ახალი ჩანაწერის დამატება")',
-        'button:has-text("Add new record")',
-        'text=ახალი ჩანაწერის დამატება',
-        'text=New records',
-    ], "add new dns")
-    if not ok:
-        raise RuntimeError("Add-record button not found")
-
-    page.wait_for_timeout(800)
-
-    # Type selector (dropdown/select/chips)
-    type_value = record["type"]
-    click_any(page, [
-        'label:has-text("Type") + *',
-        'select[name*="type" i]',
-        'input[name*="type" i]',
-        'button:has-text("A")',
-    ], "record type control", timeout=800)
-
-    # direct select option path
-    try:
-        page.locator('select[name*="type" i], select[id*="type" i]').first.select_option(type_value)
-        log(f"Selected record type via <select>: {type_value}")
-    except Exception:
-        click_any(page, [
-            f'text="{type_value}"',
-            f'li:has-text("{type_value}")',
-            f'div[role="option"]:has-text("{type_value}")',
-        ], f"record type option {type_value}", timeout=800)
-
-    fill_any(page, [
-        'input[name*="name" i]',
-        'input[id*="name" i]',
-        'input[placeholder*="Name" i]',
-        'input[placeholder*="სახელი" i]',
-    ], record["name"], "record name")
-
-    fill_any(page, [
-        'textarea[name*="value" i]',
-        'input[name*="value" i]',
-        'input[id*="value" i]',
-        'input[placeholder*="Value" i]',
-        'input[placeholder*="IP" i]',
-        'input[placeholder*="Target" i]',
-    ], record["value"], "record value")
-
-    if record.get("ttl"):
-        fill_any(page, [
-            'input[name*="ttl" i]',
-            'input[id*="ttl" i]',
-            'input[placeholder*="TTL" i]',
-        ], str(record["ttl"]), "record ttl")
-
-    if record["type"] in {"NS"} and record.get("priority"):
-        fill_any(page, [
-            'input[name*="priority" i]',
-            'input[id*="priority" i]',
-            'input[placeholder*="priority" i]',
-        ], str(record["priority"]), "record priority")
-
-    ok_save, _ = click_any(page, [
-        'button:has-text("შენახვა")',
-        'button:has-text("Save")',
-        'button[type="submit"]',
-        'button:has-text("დამატება")',
-        'button:has-text("Add")',
-    ], "record save", timeout=2000)
-    if not ok_save:
-        raise RuntimeError("Save/Add button not found for record modal")
-
-    page.wait_for_timeout(1500)
+def add_record(page, email, zone, record, result, idx):
+    verify_zone(page, email, zone)
+    forms = page.locator("form:visible").filter(has=page.locator('select[name="type"]'))
+    if forms.count():
+        raise BoundaryError("a record editor is already open")
+    one(page.get_by_role("button", name=re.compile(r"^(Add new record|ახალი ჩანაწერის დამატება)$", re.I)),
+        "add-record control").click()
+    forms.first.wait_for(state="visible")
+    form = one(forms, "record form")
+    kind = one(form.locator('select[name="type"]'), "record type")
+    kind.select_option(record.type)
+    controls = {"type": kind}
+    values = {"type": record.type, "name": record.name, "value": record.value}
+    for key in ("name", "value", "ttl"):
+        field = one(form.locator(f'[name="{key}"]'), f"record {key}")
+        controls[key] = field
+        if key == "ttl":
+            ttl = record_fields(dict(type=record.type, name=record.name, value=record.value,
+                                     ttl=field.input_value() if record.ttl is None else record.ttl)).ttl
+            values[key] = str(ttl)
+        field.fill(values[key])
+    verify_zone(page, email, zone)
+    if any(field.input_value() != values[key] for key, field in controls.items()):
+        raise BoundaryError("DNS form readback mismatch")
+    button = one(form.get_by_role("button", name=re.compile(r"^(Save|Add|შენახვა|დამატება)$", re.I)), "DNS save control")
+    if not button.is_enabled():
+        raise BoundaryError("DNS save control is disabled")
+    result.update(status="unknown", pending=idx)
+    button.click()
+    form.wait_for(state="hidden")
+    page.reload()
+    persisted = read_records(page, email, zone)
+    if persisted.count(replace(record, ttl=int(values["ttl"]))) != 1:
+        raise BoundaryError("DNS save outcome unknown")
 
 
-def detect_confirmation(page) -> dict:
-    body = ""
-    try:
-        body = page.inner_text("body")
-    except Exception:
-        pass
-
-    confirmations = {
-        "dns_add_success": "DNS წარმატებით დაემატა" in body or "success" in body.lower(),
-        "dns_change_success": "DNS წარმატებით შეიცვალა" in body,
-        "ns_change_failed": "NS-ების ცვლილება ვერ მოხერხდა" in body,
-        "check_valid": "გთხოვთ, გადაამოწმოთ ჩანაწერების სისწორე" in body,
-    }
-
-    # Capture toast/alert text candidates
-    alert_texts = []
-    for sel in ["[role='alert']", ".toast", ".notification", ".alert", ".snackbar"]:
-        try:
-            nodes = page.locator(sel)
-            count = min(nodes.count(), 5)
-            for i in range(count):
-                txt = (nodes.nth(i).inner_text() or "").strip()
-                if txt:
-                    alert_texts.append(txt)
-        except Exception:
-            pass
-
-    confirmations["alerts"] = alert_texts
-    return confirmations
+def reconcile(page, email, zone, records, apply, result):
+    existing = read_records(page, email, zone)
+    planned = existing.copy()
+    for idx, record in enumerate(records, 1):
+        action = needs_add(planned, record)
+        if action:
+            planned.append(record)
+        # The tuple value may be an ownership token. Identify it by input position.
+        print(f"{zone} #{idx} {record.type} {record.name}: {'add' if action else 'present'}")
+    if not apply:
+        result["status"] = "preview"
+        return
+    for idx, record in enumerate(records, 1):
+        if needs_add(read_records(page, email, zone), record):
+            add_record(page, email, zone, record, result, idx)
+        result["verified"].append(idx)
+        result.update(status="failed", pending=None)
+    result["status"] = "confirmed"
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Manage DNS records on domenebi.ge for existing account")
+class RecordArgument(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        arguments = getattr(namespace, self.dest) or []
+        setattr(namespace, self.dest, [*arguments, (option_string, values)])
+
+
+def main(argv=None):
+    parser = RegistrarParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--email", required=True)
-    parser.add_argument("--password", required=True)
-    parser.add_argument("--domain", required=True, help="Target domain (e.g., domenebi.ge)")
-    parser.add_argument("--record", action="append", required=True,
-                        help="Record format TYPE:name:value[:ttl[:priority]]. Can be repeated")
+    parser.add_argument("--password-stdin", action="store_true")
+    parser.add_argument("--domain", required=True)
+    parser.add_argument("--record", "--record-json", dest="records", action=RecordArgument)
+    parser.add_argument("--apply", action="store_true", help="apply the displayed additions to the verified zone")
+    parser.add_argument("--artifact-dir", help="opt in to a private status-only summary")
     parser.add_argument("--no-headless", action="store_true")
-    parser.add_argument("--artifact-dir", default="/home/exedev/clawd/artifacts/domenebi")
-
-    args = parser.parse_args()
-
-    records = [parse_record(r) for r in args.record]
-    run_dir = Path(args.artifact_dir) / f"dns-flow_{int(time.time())}"
-    run_dir.mkdir(parents=True, exist_ok=True)
-
-    network_log_path = run_dir / "network.jsonl"
-    result_path = run_dir / "result.json"
-
-    result = {
-        "started_at": datetime.now().isoformat(),
-        "domain": args.domain,
-        "records": records,
-        "artifacts": {},
-        "selectors_used": {
-            "zone_access": [
-                "text=<domain>", "button:has-text('მართვა')", "text=NS-ის მართვა", "text=Records"
-            ],
-            "add_record": [
-                "button:has-text('ახალი ჩანაწერის დამატება')", "button:has-text('Add new record')"
-            ],
-            "save_apply": [
-                "button:has-text('შენახვა')", "button:has-text('Save')", "button[type='submit']"
-            ],
-            "confirmation": [
-                "text=DNS წარმატებით დაემატა", "text=DNS წარმატებით შეიცვალა", "[role='alert']", ".toast"
-            ],
-        },
-    }
-
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=not args.no_headless)
-        context = browser.new_context(viewport={"width": 1366, "height": 900})
-        page = context.new_page()
-
-        def on_response(resp):
-            try:
-                if "domenebi.ge" not in resp.url:
-                    return
-                rec = {
-                    "ts": time.time(),
-                    "status": resp.status,
-                    "url": resp.url,
-                    "method": resp.request.method,
-                }
-                with network_log_path.open("a", encoding="utf-8") as f:
-                    f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            except Exception:
-                pass
-
-        page.on("response", on_response)
-
-        try:
-            log("Opening domenebi.ge")
-            page.goto(BASE_URL, wait_until="domcontentloaded", timeout=60000)
-            result["artifacts"]["00_home"] = save_shot(page, run_dir, "00_home")
-
-            log("Logging in")
-            login(page, args.email, args.password)
-            result["artifacts"]["01_after_login"] = save_shot(page, run_dir, "01_after_login")
-
-            log(f"Opening domain zone: {args.domain}")
-            open_domain_zone(page, args.domain)
-            ensure_records_ui(page)
-            result["artifacts"]["02_zone"] = save_shot(page, run_dir, "02_zone")
-
-            for idx, rec in enumerate(records, start=1):
-                log(f"Adding record {idx}/{len(records)}: {rec['type']} {rec['name']} -> {rec['value']}")
-                add_record(page, rec)
-                result["artifacts"][f"03_record_{idx}"] = save_shot(page, run_dir, f"03_record_{idx}")
-
-            conf = detect_confirmation(page)
-            result["confirmation"] = conf
-            result["artifacts"]["04_final"] = save_shot(page, run_dir, "04_final")
-            result["status"] = "ok" if (conf.get("dns_add_success") or not conf.get("ns_change_failed")) else "warning"
-
-        except Exception as e:
-            result["status"] = "error"
-            result["error"] = str(e)
-            try:
-                result["artifacts"]["error"] = save_shot(page, run_dir, "error")
-            except Exception:
-                pass
-        finally:
-            result["artifacts"]["network"] = str(network_log_path)
-            result["finished_at"] = datetime.now().isoformat()
-            with result_path.open("w", encoding="utf-8") as f:
-                json.dump(result, f, ensure_ascii=False, indent=2)
-            browser.close()
-
-    print(str(result_path))
+    args = parser.parse_args(argv)
+    result = dict(status="failed", verified=[], pending=None)
+    try:
+        account_email(args.email)
+        zone = domain_name(args.domain)
+        records = [record_fields(json.loads(value)) if option == "--record-json" else parse_record(value)
+                   for option, value in args.records or []]
+        if not records:
+            raise BoundaryError("specify one or more DNS records")
+        password = read_secret("Password", args.password_stdin)
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=not args.no_headless)
+            page = browser.new_page()
+            login(page, args.email, password)
+            open_domain_zone(page, args.email, zone)
+            reconcile(page, args.email, zone, records, args.apply, result)
+    except BoundaryError as error:
+        print(error, file=sys.stderr)
+    except Exception:
+        print("DNS input, browser, or provider verification failed", file=sys.stderr)
+    print(f"{result['status']}; verified input indices {result['verified']}; pending {result['pending']}")
+    diagnostics(args.artifact_dir, result["status"], result["verified"], result["pending"])
+    return 0 if result["status"] in {"confirmed", "preview"} else 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
